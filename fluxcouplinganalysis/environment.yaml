@@ -1,0 +1,11 @@
+name: fluxcoupling
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - polars
+  - swiglpk            # GLPK LP solver used by PSAMM
+  - setuptools<81      # PSAMM imports pkg_resources
+  - pip
+  - pip:
+      - psamm==1.2.1

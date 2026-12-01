@@ -1,0 +1,164 @@
+VERIFYING THE BIOMASS FLUX COUPLING RESULTS WITH THE PSAMM CLI
+===============================================================
+
+These steps use PSAMM's command-line tools to check the CSVs written by
+flux_coupling.py:
+    e_coli_core_flux_coupling.csv
+    e_coli_core_ATPM_fixedto0_flux_coupling.csv
+
+Every check below was run and passed for both models.
+
+Commands are indented 4 spaces for readability. Remove that indentation when
+pasting the multi-line blocks (the Python snippets and the "EOF" line).
+
+Recap of the CSV columns
+------------------------
+lower_ratio / upper_ratio = min / max of v_r / v_biomass over all flux states
+with v_biomass > 0 (+-inf = unbounded). Coupling classes:
+  Full               ratio fixed and nonzero (r and biomass always co-occur)
+  DirectionalReverse ratio excludes 0 => r must carry flux whenever biomass does
+  Uncoupled          ratio range includes 0
+  Inconsistent       ratio [0, 0] => r never carries flux when biomass is produced
+                     (in these models all are blocked reactions)
+
+
+0. SETUP (run from the claude_fluxcoupling/ directory)
+------------------------------------------------------
+    conda env create -f environment.yaml     # once
+    conda activate fluxcoupling
+
+Convert each SBML file to PSAMM's YAML format:
+
+    psamm-import sbml --source BiGGModelsXML/e_coli_core.xml               --dest cli_models/e_coli_core
+    psamm-import sbml --source BiGGModelsXML/e_coli_core_ATPM_fixedto0.xml --dest cli_models/e_coli_core_ATPM0
+
+Notes:
+  * Do NOT use `psamm-sbml-model` on these files. With BiGG models it fails with
+    "ValueError: Unknown reaction: 'EX_ac_e'".
+  * Reaction IDs lose the SBML "R_" prefix (R_PGK -> PGK) but are otherwise
+    identical to the CSV.
+  * PSAMM prints "Support for GLPK solver is experimental!"; this is harmless.
+
+In the commands below, set M to the model being checked:
+    M=cli_models/e_coli_core          (or cli_models/e_coli_core_ATPM0)
+
+
+1. MODEL LOADS IDENTICALLY: FBA optimum
+---------------------------------------
+    psamm-model --model $M fba | grep BIOMASS
+
+Expected biomass flux:
+    e_coli_core        0.873922
+    e_coli_core_ATPM0  0.916647
+
+
+2. INCONSISTENT ROWS: flux consistency check
+--------------------------------------------
+    psamm-model --model $M fluxcheck
+
+Expected: the same 8 reactions in both models, exactly the rows marked
+"Inconsistent" in the CSV:
+    EX_fru_e  EX_fum_e  EX_gln__L_e  EX_mal__L_e
+    FRUpts2   FUMt2_2   GLNabc       MALt2_2
+
+
+3. WHICH REACTIONS ARE REQUIRED FOR GROWTH: FVA at low growth
+-------------------------------------------------------------
+Force biomass >= 0.01 (absolute) and compute every reaction's flux range:
+
+    psamm-model --model $M fva --threshold 0.01 > fva.tsv
+
+Columns: reaction, min, max, equation. A reaction is required for growth when
+its range excludes 0 (min > 0 or max < 0).
+
+Expected:
+  * Every DirectionalReverse or Full reaction in the CSV has a range that
+    excludes 0. Example: PGK max < 0.
+  * Every Uncoupled reaction has a range that includes 0.
+
+Do not use a much smaller threshold. At 1e-6, the required fluxes
+(ratio x 1e-6) become indistinguishable from solver noise.
+
+Comparison script (run inside the env; change the two paths per model):
+
+    python - <<'EOF'
+    import polars as pl
+    csv = pl.read_csv("e_coli_core_flux_coupling.csv").with_columns(pl.col("reaction").str.strip_prefix("R_"))
+    fva = pl.read_csv("fva.tsv", separator="\t", has_header=False, truncate_ragged_lines=True,
+                      new_columns=["reaction", "min", "max", "eq"])
+    j = csv.join(fva, on="reaction").filter(pl.col("coupling") != "Inconsistent")
+    required = (pl.col("min") > 1e-6) | (pl.col("max") < -1e-6)
+    print("mismatches:", j.filter(required != pl.col("coupling").is_in(["DirectionalReverse", "Full"])))
+    EOF
+
+Expected: an empty mismatch table (0 rows) for both models.
+
+
+4. FULL COUPLING RATIO: FBA fluxes
+----------------------------------
+Full coupling means v_r / v_biomass is the same in every flux state, so any FBA
+solution shows it:
+
+    psamm-model --model $M fba | grep -E "^(BIOMASS|EX_pi_e|PIt2r)\s"
+
+Expected: EX_pi_e / BIOMASS = -3.6787 and PIt2r / BIOMASS = 3.6787 in both
+models.
+
+
+5. EXACT RATIO BOUNDS: PSAMM console
+------------------------------------
+The ratio bounds come from solving LPs, and no stock CLI subcommand reports them
+(see the note on `fluxcoupling` below). The PSAMM console loads the model through
+the psamm-import/YAML path, which is independent of the SBML reader that
+flux_coupling.py uses. Recompute a few bounds there:
+
+    psamm-model --model $M console
+
+then paste (end with a blank line after the for-loop):
+
+    from psamm import fluxcoupling
+    from psamm.lpsolver import generic
+    mm = model.create_metabolic_model()
+    p = fluxcoupling.FluxCouplingProblem(mm, {}, generic.Solver())
+    for r in ["PGK", "GAPD", "CS", "RPI", "GLNS", "ATPM", "EX_pi_e", "EX_glc__D_e", "PGI"]: print(r, p.solve(r, model.biomass_reaction))
+
+`None` means unbounded (-inf for the first value, inf for the second). Expected
+values after rounding:
+
+    reaction      e_coli_core               e_coli_core_ATPM0
+    PGK           (-inf, -12.5402)          (-inf, -12.5402)
+    GAPD          (12.5402, inf)            (12.5402, inf)
+    CS            (1.0789, inf)             (1.0789, inf)
+    RPI           (-inf, -0.7188)           (-inf, -0.7188)
+    GLNS          (0.2557, inf)             (0.2557, inf)
+    ATPM          (9.600405, inf)           (0.0, inf)
+    EX_pi_e       (-3.6787, -3.6787)        (-3.6787, -3.6787)
+    EX_glc__D_e   (-inf, -11.442675)        (-inf, -10.909319)
+    PGI           (-inf, inf)               (-inf, inf)
+
+Any reaction ID from the CSV (without "R_") can be added to the list.
+
+Two quick sanity checks on these numbers:
+  * GLNS 0.2557 equals biomass's L-glutamine coefficient. GLNS is the only
+    glutamine source, because glutamine uptake is blocked.
+  * The minimum glucose ratio is 10 / max growth: 10 / 0.873922 = 11.4427 and
+    10 / 0.916647 = 10.9093. Glucose uptake is capped at 10.
+
+
+NOTE: WHY NOT JUST RUN `psamm-model fluxcoupling`?
+-------------------------------------------------
+    psamm-model --model $M fluxcoupling --parallel 1
+
+This command answers a different question, so its numbers will NOT match the
+CSVs:
+  * It constrains biomass to >= 99.9% of the FBA optimum. flux_coupling.py leaves
+    biomass unconstrained, which is classic flux coupling analysis. Near-optimal
+    growth bounds almost every ratio, so the CLI groups about 70 reactions
+    (including ATPM and PGI) with biomass.
+  * It tests all reaction pairs but prints only coupled pairs. It skips any
+    reaction already placed in a coupled group, so most biomass pairs are never
+    printed.
+  * It uses PSAMM's classify_coupling without rounding. A value like
+    -3.5e-15 is then treated as nonzero (e.g. ACALD is reported "Partial").
+It is useful for exploring coupling near maximal growth, not for checking these
+results.

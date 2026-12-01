@@ -1,0 +1,99 @@
+SESSION SUMMARY - 2026-11-19
+Toy network flux coupling + E. coli bug check
+==============================================
+
+1. REQUEST
+----------
+Run flux coupling analysis in the style of PSAMM on a 4-reaction toy network.
+Rules: don't edit existing files, ask questions when needed, put new files in toynet/.
+Show the stoichiometric matrix before starting the analysis.
+
+2. TOY NETWORK (confirmed by user)
+----------------------------------
+  R1: -> X   (uptake)
+  R2: X ->   (growth)
+  R3: X -> Y
+  R4: Y ->   (growth)
+
+  Stoichiometric matrix:
+          R1  R2  R3  R4
+      X   +1  -1  -1   0
+      Y    0   0  +1  -1
+
+Decisions made through Q&A:
+  - All reactions reversible. Bounds: R1 in [-1000, 10] (uptake <= 10); R2, R3, R4 in [-1000, 1000].
+  - First plan (use PSAMM directly, R2 or R4 as the single biomass reaction) was rejected.
+    Reason: when R2 is the biomass reaction, R4 running in reverse acts as an extra
+    source, so growth could reach 1010. The user wanted a minimum-growth constraint
+    applied to the whole network instead.
+  - Final approach: own LPs (scipy linprog), "in the spirit of PSAMM" but not with it.
+    Growth g = v2 + v4. Constraint g >= 0.999 * g_max (PSAMM CLI default).
+    The mass balance forces g = v1, so g_max = 10 and g_min = 9.99.
+  - New conda env "toynet" (python 3.11, numpy, scipy, polars).
+
+3. METHOD (toynet/toynet.py)
+----------------------------
+  - FBA: maximize v2 + v4, which gives g_max = 10.
+  - FVA under g >= g_min.
+  - Ratio LP (Charnes-Cooper, as in PSAMM's FluxCouplingProblem):
+    S w = 0, LB*t <= w <= UB*t, g(w) >= g_min*t, w_j = s (s = +1 and -1), t >= 0;
+    minimize and maximize w_i to get the range of v_i / v_j.
+    Includes the fixes from ../flux_coupling.py: both signs of v_j, a feasibility test
+    to tell infeasible from unbounded, and rounding to 6 decimals.
+  - Classification uses the same rules as classify() in ../flux_coupling.py.
+  - All 12 ordered pairs are evaluated. Full and Partial pairs are merged into coupled sets.
+  - Each reaction is also compared against total growth (v2 + v4).
+
+  Run: cd toynet && conda run -n toynet python toynet.py
+
+4. TOY RESULTS
+--------------
+  FVA: R1 in [9.99, 10]; R2, R3, R4 each in [-990.01, 1000].
+
+  Growth coupling: R1 is Full (ratio 1). R2, R3 and R4 are DirectionalForward.
+
+  Pairwise:
+    R3 <-> R4                  Full (ratio 1), coupled set {R3, R4}
+    R2, R3, R4 -> R1           DirectionalForward (if R_j carries flux, so does R1;
+                               R1 never reaches 0 under the growth constraint)
+    R1 vs R2, R3, R4           DirectionalReverse (the same relation seen from the other side)
+    R2 <-> R3, R4              Uncoupled (growth can use either route or a mix)
+  The ratios of about -99 to 100 come from internal loops, e.g. R2 reversed feeding R3 -> R4.
+  The all-reversible bounds allow these loops.
+
+  Output files: toynet_fva.csv, toynet_growth_coupling.csv,
+                toynet_pairwise_coupling.csv, toynet_coupled_sets.csv
+
+5. BUG FOUND IN ratio_range / classify
+--------------------------------------
+  The first toy run labelled R1 vs R2, R3, R4 as "Uncoupled", which was wrong.
+  For a reversible v2, the v2 > 0 range of v1/v2 was [0.00999, inf) and the v2 < 0
+  range was (-inf, -0.0101]. Merging them into (-inf, inf) made it look as if a ratio
+  of 0 (v1 = 0 while v2 != 0) was possible.
+  Fix: ratio_range also returns a "zero" flag (any single-sign range contains 0), and
+  classify uses that flag instead of checking lo <= 0 <= hi.
+  ../flux_coupling.py has the same logic.
+
+6. E. COLI IMPACT CHECK (ecoli_bugfix/)
+---------------------------------------
+  - flux_coupling.py was copied into ecoli_bugfix/ and given the same zero-flag fix;
+    it reads models from ../BiGGModelsXML. The original files were not modified.
+  - Rerun on both models (outputs saved in ecoli_bugfix/), compared with the originals:
+      flux_coupling.csv       0 of 94 rows differ (both models)
+      pairwise_coupling.csv   0 of 833 rows (e_coli_core) / 0 of 871 rows (ATPM_fixedto0) differ
+      coupled_sets.csv        identical (11 sets)
+  - Check across all 7,482 ordered pairs of unblocked reactions:
+      biomass >= 0.999*opt:  0 affected pairs in either model
+      no growth threshold:   53 affected pairs (e_coli_core), 38 (ATPM_fixedto0).
+                             None of these appear in the saved outputs, because the
+                             no-threshold output only compares each reaction to biomass,
+                             which is irreversible. Examples: ATPM (which has a nonzero
+                             lower bound) vs ATPS4r; EX_glc__D_e vs others in the ATPM model.
+  - Conclusion: the existing E. coli results are unaffected. Use the fixed version for any
+    future all-pairs analysis without a growth threshold.
+
+7. FILES CREATED THIS SESSION
+-----------------------------
+  toynet/environment.yaml, toynet/toynet.py, toynet/toynet_*.csv (4 files),
+  toynet/session_summary_2026-11-19.txt (this file)
+  ecoli_bugfix/flux_coupling.py, ecoli_bugfix/e_coli_core*_*.csv (6 files)

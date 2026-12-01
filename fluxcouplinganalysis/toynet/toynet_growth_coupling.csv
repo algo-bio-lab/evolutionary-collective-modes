@@ -1,0 +1,5 @@
+reaction,lower_ratio,upper_ratio,coupling
+R1,1.0,1.0,Full
+R2,-99.1001,100.1001,DirectionalForward
+R3,-99.1001,100.1001,DirectionalForward
+R4,-99.1001,100.1001,DirectionalForward
